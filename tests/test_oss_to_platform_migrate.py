@@ -836,3 +836,143 @@ def test_full_flow_auth_export_and_imports_memories(tmp_path: Path) -> None:
     event_names = [event["event"] for event in events]
     assert "oss.migrate.authenticated" in event_names
     assert "oss.migrate.completed" in event_names
+
+
+def test_full_flow_preserves_expiration_date_at_top_level_and_omits_when_undated(tmp_path: Path) -> None:
+    qdrant_pages = [
+        {
+            "points": [
+                {
+                    "id": "point-expiring",
+                    "payload": {
+                        "data": "Trial access ends soon",
+                        "hash": "hash-expiring",
+                        "user_id": "alice",
+                        "expiration_date": "2030-01-31",
+                        "topic": "billing",
+                    },
+                },
+                {
+                    "id": "point-permanent",
+                    "payload": {
+                        "data": "User prefers dark mode",
+                        "hash": "hash-permanent",
+                        "user_id": "alice",
+                    },
+                },
+                {
+                    "id": "point-cleared",
+                    "payload": {
+                        "data": "Cleared expiry memory",
+                        "hash": "hash-cleared",
+                        "user_id": "alice",
+                        "expiration_date": None,
+                    },
+                },
+            ],
+            "next_page_offset": None,
+        }
+    ]
+
+    with MigrationHTTPServer(ping_emails={"verified-key": "alice@example.com"}, qdrant_pages=qdrant_pages) as server:
+        result, _mem0_dir, output_path = run_full_script(
+            tmp_path,
+            server,
+            "--email",
+            "alice@example.com",
+            "--code",
+            "123456",
+            "--user-id",
+            "alice",
+        )
+
+    assert result.returncode == 0, result.stderr
+    assert "Imported: 3" in result.stdout
+
+    artifact = json.loads(output_path.read_text(encoding="utf-8"))
+    exported_by_id = {record["id"]: record for record in artifact["records"]}
+    assert exported_by_id["point-expiring"]["expiration_date"] == "2030-01-31"
+    assert exported_by_id["point-expiring"]["metadata"] == {"topic": "billing"}
+    assert "expiration_date" not in exported_by_id["point-permanent"]
+    assert "metadata" not in exported_by_id["point-permanent"]
+
+    add_bodies = {
+        request["body"]["messages"][0]["content"]: request["body"]
+        for request in server.requests
+        if request["path"] == "/v3/memories/add/"
+    }
+
+    expiring = add_bodies["Trial access ends soon"]
+    assert expiring["expiration_date"] == "2030-01-31"
+    assert "expiration_date" not in expiring["metadata"]
+    assert expiring["metadata"]["topic"] == "billing"
+
+    permanent = add_bodies["User prefers dark mode"]
+    assert "expiration_date" not in permanent
+    assert "expiration_date" not in permanent["metadata"]
+
+    cleared = add_bodies["Cleared expiry memory"]
+    assert "expiration_date" not in cleared
+    assert "expiration_date" not in cleared["metadata"]
+
+
+def test_import_promotes_expiration_date_from_top_level_and_legacy_metadata(tmp_path: Path) -> None:
+    input_path = tmp_path / "import.json"
+    input_path.write_text(
+        json.dumps(
+            {
+                "source": {"sdk": "python", "vector_store": "qdrant", "collection": "mem0_test"},
+                "records": [
+                    {
+                        "id": "local-top-level",
+                        "memory": "Top-level expiring memory",
+                        "hash": "hash-1",
+                        "user_id": "alice",
+                        "expiration_date": "2030-01-31",
+                        "metadata": {"topic": "trial"},
+                    },
+                    {
+                        "id": "local-legacy-meta",
+                        "memory": "Legacy metadata expiring memory",
+                        "hash": "hash-2",
+                        "user_id": "alice",
+                        "metadata": {"expiration_date": "2031-06-15", "topic": "promo"},
+                    },
+                    {
+                        "id": "local-blank",
+                        "memory": "Blank expiration memory",
+                        "hash": "hash-3",
+                        "user_id": "alice",
+                        "expiration_date": "   ",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with MigrationHTTPServer(ping_emails={"import-key": "alice@example.com"}) as server:
+        result, _mem0_dir = run_import_script(tmp_path, server, input_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "Imported: 3" in result.stdout
+
+    add_bodies = {
+        request["body"]["messages"][0]["content"]: request["body"]
+        for request in server.requests
+        if request["path"] == "/v3/memories/add/"
+    }
+
+    top_level = add_bodies["Top-level expiring memory"]
+    assert top_level["expiration_date"] == "2030-01-31"
+    assert "expiration_date" not in top_level["metadata"]
+    assert top_level["metadata"]["topic"] == "trial"
+
+    legacy = add_bodies["Legacy metadata expiring memory"]
+    assert legacy["expiration_date"] == "2031-06-15"
+    assert "expiration_date" not in legacy["metadata"]
+    assert legacy["metadata"]["topic"] == "promo"
+
+    blank = add_bodies["Blank expiration memory"]
+    assert "expiration_date" not in blank
+    assert "expiration_date" not in blank["metadata"]

@@ -696,7 +696,7 @@ def normalize_qdrant_point(point: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         payload = {}
 
-    promoted_payload_keys = ("user_id", "agent_id", "run_id", "actor_id", "role")
+    promoted_payload_keys = ("user_id", "agent_id", "run_id", "actor_id", "role", "expiration_date")
     core_and_promoted_keys = {
         "data",
         "hash",
@@ -843,9 +843,23 @@ def parse_timestamp(value: Any) -> Optional[int]:
         return None
 
 
+def extract_expiration_date(record: Dict[str, Any]) -> Optional[str]:
+    if "expiration_date" in record:
+        value = record.get("expiration_date")
+    else:
+        metadata = record.get("metadata")
+        value = metadata.get("expiration_date") if isinstance(metadata, dict) else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped:
+            return stripped
+    return None
+
+
 def build_import_metadata(source: Dict[str, Any], record: Dict[str, Any]) -> Dict[str, Any]:
     existing_metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
     metadata = dict(existing_metadata)
+    metadata.pop("expiration_date", None)
     metadata.update(
         {
             "mem0_migration_source": record.get("source") or "python_oss_qdrant",
@@ -878,6 +892,10 @@ def build_import_payload(source: Dict[str, Any], record: Dict[str, Any]) -> Dict
     timestamp = parse_timestamp(record.get("created_at"))
     if timestamp is not None:
         payload["timestamp"] = timestamp
+
+    expiration_date = extract_expiration_date(record)
+    if expiration_date is not None:
+        payload["expiration_date"] = expiration_date
 
     if not any(payload.get(key) for key in ("user_id", "agent_id", "run_id")):
         raise MigrationError("record must have at least one of user_id, agent_id, or run_id")
